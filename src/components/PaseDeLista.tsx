@@ -33,8 +33,14 @@ export default function PaseDeLista({
     [renglones]
   );
 
+  // Quien tiene permiso nunca cuenta como ausente, aunque se haya guardado
+  // como ausente antes de que el papá o la mamá llamara para justificar.
   const [ausentes, setAusentes] = useState<Set<string>>(
-    () => new Set(renglones.filter((r) => r.estatus === "ausente").map((r) => r.alumno_id))
+    () => new Set(
+      renglones
+        .filter((r) => r.estatus === "ausente" && !r.justificacion)
+        .map((r) => r.alumno_id)
+    )
   );
   const [confirmando, setConfirmando] = useState(false);
   const [enviando, setEnviando] = useState(false);
@@ -52,7 +58,9 @@ export default function PaseDeLista({
     });
   }
 
-  const listaAusentes = renglones.filter((r) => ausentes.has(r.alumno_id));
+  const listaAusentes = renglones.filter(
+    (r) => ausentes.has(r.alumno_id) && !r.justificacion
+  );
   const totalJustificados = renglones.filter((r) => r.justificacion).length;
   const totalPresentes = renglones.length - listaAusentes.length - totalJustificados;
   const sinCorreo = listaAusentes.filter((r) => r.correos.length === 0);
@@ -68,7 +76,7 @@ export default function PaseDeLista({
           grupo_id: grupoId,
           nivel,
           fecha,
-          ausentes: [...ausentes],
+          ausentes: [...ausentes].filter((id) => !bloqueados.has(id)),
           presentes: renglones
             .filter((r) => !ausentes.has(r.alumno_id) && !bloqueados.has(r.alumno_id))
             .map((r) => r.alumno_id),
@@ -139,7 +147,7 @@ export default function PaseDeLista({
       <div className="lista">
         {renglones.map((r, i) => {
           const bloqueado = Boolean(r.justificacion);
-          const marcado = ausentes.has(r.alumno_id);
+          const marcado = !bloqueado && ausentes.has(r.alumno_id);
           return (
             <button
               key={r.alumno_id}
