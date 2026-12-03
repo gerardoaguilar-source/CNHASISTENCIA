@@ -254,6 +254,12 @@ export async function crearJustificacion(d: {
       fecha_inicio: d.fecha_inicio, fecha_fin: d.fecha_fin,
       motivo: d.motivo, cancelada: false, creado_en: new Date().toISOString(),
     });
+    estadoDemo().asistencia.forEach((v, k) => {
+      const [alumnoId, f] = k.split("|");
+      if (alumnoId !== d.alumno_id || v.estatus !== "ausente") return;
+      if (f < d.fecha_inicio || f > d.fecha_fin) return;
+      v.estatus = "justificado";
+    });
     return;
   }
   const sb = await supabaseServidor();
@@ -262,6 +268,15 @@ export async function crearJustificacion(d: {
     fecha_fin: d.fecha_fin, motivo: d.motivo, registrado_por: d.perfil_id ?? null,
   });
   if (error) throw new Error(error.message);
+
+  // Si ya se había guardado como ausente en esos días (el papá o la mamá
+  // llamó después del pase de lista), pasa a justificado: deja de contar en
+  // "N ausentes" y en el historial sale como justificado. Si esto fallara, el
+  // permiso ya quedó registrado y la lista lo corrige al volver a guardarse.
+  await sb.from("asistencia")
+    .update({ estatus: "justificado" })
+    .eq("alumno_id", d.alumno_id).eq("estatus", "ausente")
+    .gte("fecha", d.fecha_inicio).lte("fecha", d.fecha_fin);
 }
 
 export async function cancelarJustificacion(id: string): Promise<void> {
