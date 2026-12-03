@@ -32,7 +32,26 @@ export async function POST(req: Request) {
     );
   }
 
-  const { grupo_id, nivel, fecha, ausentes = [], presentes = [], justificados = [], notificar } = cuerpo;
+  const { grupo_id, nivel, fecha, notificar } = cuerpo;
+  // Sin repetidos: un mismo alumno dos veces hace que la base rechace toda la lista.
+  const unicos = (v: unknown) =>
+    [...new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : [])];
+  let ausentes = unicos(cuerpo.ausentes);
+  let presentes = unicos(cuerpo.presentes);
+  let justificados = unicos(cuerpo.justificados);
+
+  /**
+   * Quien tiene permiso vigente ese día queda SOLO como justificado: no se
+   * guarda como ausente ni se avisa a sus papás, aunque la pantalla lo mande
+   * marcado (pasa cuando se guardó la lista y después llamaron a justificar).
+   */
+  const aplicarPermisos = (conPermiso: Iterable<string>) => {
+    const j = new Set([...justificados, ...conPermiso]);
+    justificados = [...j];
+    ausentes = ausentes.filter((id) => !j.has(id));
+    const a = new Set(ausentes);
+    presentes = presentes.filter((id) => !j.has(id) && !a.has(id));
+  };
 
   if (!grupo_id || !fecha || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
     return NextResponse.json(
@@ -50,6 +69,14 @@ export async function POST(req: Request) {
   if (!haySupabase()) {
     const st = estadoDemo();
     const grupo = GRUPOS_DEMO.find((g) => g.id === grupo_id);
+
+    const marcados = new Set([...ausentes, ...presentes, ...justificados]);
+    aplicarPermisos(
+      st.justificaciones
+        .filter((x) => !x.cancelada && marcados.has(x.alumno_id) &&
+                       fecha >= x.fecha_inicio && fecha <= x.fecha_fin)
+        .map((x) => x.alumno_id)
+    );
 
     presentes.forEach((id) => st.asistencia.set(`${id}|${fecha}`, { estatus: "presente", notificado: false }));
     justificados.forEach((id) => st.asistencia.set(`${id}|${fecha}`, { estatus: "justificado", notificado: false }));
@@ -88,6 +115,25 @@ export async function POST(req: Request) {
       { ok: false, enviados: 0, sinCorreo: [], fallidos: [], mensaje: "Tu sesión expiró. Vuelve a entrar." },
       { status: 401 }
     );
+  }
+
+  // --- 0. Permisos vigentes (se revisan aquí, no solo en la pantalla) --
+  // La pantalla pudo quedar abierta desde antes de que se registrara el
+  // permiso. Si no se pueden revisar, no se guarda ni se avisa a nadie.
+  const marcados = [...new Set([...ausentes, ...presentes, ...justificados])];
+  if (marcados.length) {
+    const { data: permisos, error: errorPermisos } = await sb
+      .from("justificaciones")
+      .select("alumno_id")
+      .in("alumno_id", marcados).eq("cancelada", false)
+      .lte("fecha_inicio", fecha).gte("fecha_fin", fecha);
+    if (errorPermisos) {
+      return NextResponse.json(
+        { ok: false, enviados: 0, sinCorreo: [], fallidos: [], mensaje: `No se pudieron revisar los permisos: ${errorPermisos.message}` },
+        { status: 500 }
+      );
+    }
+    aplicarPermisos(((permisos ?? []) as { alumno_id: string }[]).map((p) => p.alumno_id));
   }
 
   // --- 1. Guardar la asistencia del día -----------------------------
