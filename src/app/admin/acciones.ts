@@ -2,13 +2,25 @@
 
 import { revalidatePath } from "next/cache";
 import {
-  buscarAlumnos, cancelarJustificacion, crearJustificacion, perfilActual,
+  buscarAlumnos, buscarAlumnosConsulta, cancelarJustificacion, crearJustificacion,
+  perfilActual, type AlumnoHallado,
 } from "@/lib/datos";
 
 export async function accionBuscarAlumnos(texto: string) {
   const perfil = await perfilActual();
   if (!perfil) return [];
   return buscarAlumnos(texto);
+}
+
+/** Búsqueda para "Consulta de alumno" en el historial (incluye dados de baja). */
+export async function accionBuscarAlumnosConsulta(texto: string): Promise<AlumnoHallado[]> {
+  const perfil = await perfilActual();
+  if (!perfil) return [];
+  try {
+    return await buscarAlumnosConsulta(String(texto ?? "").slice(0, 80));
+  } catch {
+    return [];
+  }
 }
 
 export async function accionCrearJustificacion(datos: {
