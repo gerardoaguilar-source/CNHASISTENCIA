@@ -457,4 +457,204 @@ export async function historialAusencias(desde: string, hasta: string) {
   }));
 }
 
+/* ==================================================================== */
+/*  CONSULTA DE UN ALUMNO (historial)                                   */
+/* ==================================================================== */
+
+/** Para comparar nombres sin acentos, mayúsculas ni signos. */
+function claveNombre(s: string): string {
+  return s
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9 ]/g, "")
+    .replace(/\s+/g, " ").trim();
+}
+
+export interface AlumnoHallado {
+  id: string;
+  nombre_completo: string;
+  grupo_nombre: string;
+  nivel: Nivel | null;
+  activo: boolean;
+}
+
+/**
+ * Búsqueda de alumnos para la consulta del historial. A diferencia de
+ * buscarAlumnos(): acepta varias palabras en cualquier orden ("amaya ambar"),
+ * no distingue acentos, e incluye a los dados de baja (su historial sigue
+ * existiendo). Compara aquí y no en la base para poder ignorar los acentos.
+ */
+export async function buscarAlumnosConsulta(texto: string, limite = 20): Promise<AlumnoHallado[]> {
+  const palabras = claveNombre(texto).split(" ").filter(Boolean);
+  if (palabras.join("").length < 2) return [];
+
+  let todos: AlumnoHallado[];
+
+  if (!haySupabase()) {
+    todos = ALUMNOS_DEMO.map((a) => {
+      const g = GRUPOS_DEMO.find((x) => x.id === a.grupo_id);
+      return {
+        id: a.id, nombre_completo: a.nombre_completo,
+        grupo_nombre: g?.nombre ?? "", nivel: g?.nivel ?? null, activo: true,
+      };
+    });
+  } else {
+    const sb = await supabaseServidor();
+    // Supabase entrega máximo 1000 renglones por consulta: se pide por partes.
+    const PARTE = 1000;
+    const data: unknown[] = [];
+    for (let i = 0; i < 20; i++) {
+      const { data: parte, error } = await sb
+        .from("alumnos")
+        .select("id, nombre, apellido_paterno, apellido_materno, activo, grupos(nombre, nivel)")
+        .order("id")
+        .range(i * PARTE, (i + 1) * PARTE - 1);
+      if (error) throw new Error(error.message);
+      data.push(...(parte ?? []));
+      if (!parte || parte.length < PARTE) break;
+    }
+    type Fila = {
+      id: string; nombre: string; apellido_paterno: string; apellido_materno: string;
+      activo: boolean; grupos: { nombre: string; nivel: Nivel } | null;
+    };
+    todos = (data as Fila[]).map((a) => ({
+      id: a.id,
+      nombre_completo: [a.apellido_paterno, a.apellido_materno, a.nombre]
+        .filter(Boolean).join(" ").replace(/\s+/g, " ").trim(),
+      grupo_nombre: a.grupos?.nombre ?? "",
+      nivel: a.grupos?.nivel ?? null,
+      activo: a.activo !== false,
+    }));
+  }
+
+  return todos
+    .filter((a) => {
+      const clave = claveNombre(a.nombre_completo);
+      return palabras.every((p) => clave.includes(p));
+    })
+    .sort((x, y) =>
+      Number(y.activo) - Number(x.activo) ||
+      x.nombre_completo.localeCompare(y.nombre_completo, "es") ||
+      x.grupo_nombre.localeCompare(y.grupo_nombre, "es", { numeric: true })
+    )
+    .slice(0, limite);
+}
+
+export interface HistorialDeAlumno {
+  alumno: AlumnoHallado;
+  /** Faltas, permisos y retardos del periodo, del más reciente al más antiguo. */
+  filas: { fecha: string; estatus: string; notificado: boolean; correos: string[] }[];
+  /** Permisos no cancelados que tocan algún día del periodo. */
+  permisos: { fecha_inicio: string; fecha_fin: string; motivo: string }[];
+}
+
+/**
+ * Historial de UN alumno en un periodo. Se busca por su id (nunca por nombre)
+ * para no confundirlo con otro que se llame igual. Entrega null si no existe.
+ */
+export async function historialAlumno(
+  alumnoId: string, desde: string, hasta: string
+): Promise<HistorialDeAlumno | null> {
+  if (!haySupabase()) {
+    const a = ALUMNOS_DEMO.find((x) => x.id === alumnoId);
+    if (!a) return null;
+    const g = GRUPOS_DEMO.find((x) => x.id === a.grupo_id);
+    const st = estadoDemo();
+    const filas: HistorialDeAlumno["filas"] = [];
+    st.asistencia.forEach((v, k) => {
+      const [id, fecha] = k.split("|");
+      if (id !== alumnoId || fecha < desde || fecha > hasta) return;
+      if (v.estatus === "presente") return;
+      filas.push({
+        fecha, estatus: v.estatus, notificado: v.notificado,
+        correos: v.notificado ? a.correos : [],
+      });
+    });
+    return {
+      alumno: {
+        id: a.id, nombre_completo: a.nombre_completo,
+        grupo_nombre: g?.nombre ?? "", nivel: g?.nivel ?? null, activo: true,
+      },
+      filas: filas.sort((x, y) => y.fecha.localeCompare(x.fecha)),
+      permisos: st.justificaciones
+        .filter((j) => !j.cancelada && j.alumno_id === alumnoId &&
+                       j.fecha_inicio <= hasta && j.fecha_fin >= desde)
+        .map((j) => ({ fecha_inicio: j.fecha_inicio, fecha_fin: j.fecha_fin, motivo: j.motivo }))
+        .sort((x, y) => x.fecha_inicio.localeCompare(y.fecha_inicio)),
+    };
+  }
+
+  // Un id que no tiene forma de id haría fallar la consulta.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(alumnoId)) return null;
+
+  const sb = await supabaseServidor();
+  const { data: alumno, error: errorAlumno } = await sb
+    .from("alumnos")
+    .select("id, nombre, apellido_paterno, apellido_materno, activo, grupos(nombre, nivel)")
+    .eq("id", alumnoId)
+    .maybeSingle();
+  if (errorAlumno) throw new Error(errorAlumno.message);
+  if (!alumno) return null;
+
+  const PARTE = 1000;
+  const asis: unknown[] = [];
+  for (let i = 0; i < 20; i++) {
+    const { data: parte, error } = await sb
+      .from("asistencia")
+      .select("fecha, estatus")
+      .eq("alumno_id", alumnoId)
+      .gte("fecha", desde).lte("fecha", hasta)
+      .neq("estatus", "presente")
+      .order("fecha", { ascending: false })
+      .range(i * PARTE, (i + 1) * PARTE - 1);
+    if (error) throw new Error(error.message);
+    asis.push(...(parte ?? []));
+    if (!parte || parte.length < PARTE) break;
+  }
+
+  const [{ data: notifs, error: errorNotifs }, { data: justifs, error: errorJustifs }] =
+    await Promise.all([
+      sb.from("notificaciones")
+        .select("fecha, destinatarios")
+        .eq("alumno_id", alumnoId).eq("estatus", "enviado")
+        .gte("fecha", desde).lte("fecha", hasta)
+        .limit(PARTE),
+      sb.from("justificaciones")
+        .select("fecha_inicio, fecha_fin, motivo")
+        .eq("alumno_id", alumnoId).eq("cancelada", false)
+        .lte("fecha_inicio", hasta).gte("fecha_fin", desde)
+        .order("fecha_inicio")
+        .limit(PARTE),
+    ]);
+  if (errorNotifs) throw new Error(errorNotifs.message);
+  if (errorJustifs) throw new Error(errorJustifs.message);
+
+  const avisos = new Map<string, string[]>();
+  for (const n of (notifs ?? []) as { fecha: string; destinatarios: string[] | null }[]) {
+    avisos.set(n.fecha, n.destinatarios ?? []);
+  }
+
+  const a = alumno as unknown as {
+    id: string; nombre: string; apellido_paterno: string; apellido_materno: string;
+    activo: boolean; grupos: { nombre: string; nivel: Nivel } | null;
+  };
+  return {
+    alumno: {
+      id: a.id,
+      nombre_completo: [a.apellido_paterno, a.apellido_materno, a.nombre]
+        .filter(Boolean).join(" ").replace(/\s+/g, " ").trim(),
+      grupo_nombre: a.grupos?.nombre ?? "",
+      nivel: a.grupos?.nivel ?? null,
+      activo: a.activo !== false,
+    },
+    filas: (asis as { fecha: string; estatus: string }[]).map((r) => ({
+      fecha: r.fecha,
+      estatus: r.estatus,
+      notificado: avisos.has(r.fecha),
+      correos: avisos.get(r.fecha) ?? [],
+    })),
+    permisos: ((justifs ?? []) as { fecha_inicio: string; fecha_fin: string; motivo: string | null }[])
+      .map((j) => ({ fecha_inicio: j.fecha_inicio, fecha_fin: j.fecha_fin, motivo: j.motivo ?? "" })),
+  };
+}
+
 export { supabaseAdmin };
