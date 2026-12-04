@@ -16,10 +16,13 @@ import { useEffect, useRef, useState } from "react";
 export default function DescargarPdf({
   href,
   nombre,
+  secundario = false,
   children,
 }: {
   href: string;
   nombre: string;
+  /** Botón blanco en lugar de verde, para cuando hay varios juntos. */
+  secundario?: boolean;
   children: React.ReactNode;
 }) {
   const [estado, setEstado] = useState<"inicio" | "preparando" | "listo" | "error">("inicio");
@@ -122,7 +125,7 @@ export default function DescargarPdf({
     <>
       {estado !== "listo" && (
         <a
-          className="btn btn-principal btn-ancho"
+          className={`btn btn-ancho ${secundario ? "btn-neutro" : "btn-principal"}`}
           href={href}
           download
           onClick={alTocar}
